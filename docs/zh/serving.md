@@ -29,6 +29,35 @@ curl --fail http://127.0.0.1:8000/v1/capabilities
 确认服务就绪后，发送一次观测检查相机和状态映射。
 上述命令只监听本机；Control 位于其他节点时，需改为该节点可访问的监听地址，并配置网络访问权限。
 
+## ActiveVLN R2R
+
+ActiveVLN 直接使用标准会话 API，无需启动 benchmark 服务或复制适配器。
+创建 `activevln.json`：
+
+```json
+{
+  "image_fields": ["observation.images.rgb"],
+  "return_image": true,
+  "policy_kwargs": {"attention": "sdpa", "do_sample": false, "max_context": 32768}
+}
+```
+
+```bash
+embodiinfer-http-serve --policy activevln --checkpoint /models/activevln-r2r \
+  --adapter-config activevln.json --dtype bfloat16 --no-cuda-graph \
+  --max-batch 1 --max-sessions 4 --max-images 1 \
+  --host 127.0.0.1 --port 8059
+```
+
+每步发送一张 JPEG/PNG（不超过 400 万像素）和任务指令。连续导航复用同一
+session；更换任务指令前 reset。返回动作空间为 `activevln.r2r.discrete.v1`，
+一个 `discrete_chunk` 包含三行 `rows`：0 停止，1 前进（**厘米**），2/3 左右转
+（**度**），-1 为填充。执行前检查 `parsed_valid`。
+
+`metadata.return_image` 可以覆盖适配器的默认值（未配置时为 false）。开启后，
+`values.visualization` 返回 `mime_type: image/jpeg` 和 `data_base64`，表示观测图
+加动作标注。当前适配器只声明 R2R、B=1 的能力。
+
 ## 发送观测并获取动作 {#send-your-first-observation}
 
 保持服务运行，准备 JPEG/PNG 相机图像和 `state.json`，字段名与适配器配置一致。
