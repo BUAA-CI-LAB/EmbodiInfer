@@ -32,6 +32,36 @@ Send an observation next to check your camera and state mappings.
 The command above listens locally. For a remote Control node, select a reachable
 bind address and configure access appropriate to your network.
 
+## ActiveVLN R2R
+
+ActiveVLN uses the standard session API; no benchmark server or copied adapter is
+needed. Create `activevln.json`:
+
+```json
+{
+  "image_fields": ["observation.images.rgb"],
+  "return_image": true,
+  "policy_kwargs": {"attention": "sdpa", "do_sample": false, "max_context": 32768}
+}
+```
+
+```bash
+embodiinfer-http-serve --policy activevln --checkpoint /models/activevln-r2r \
+  --adapter-config activevln.json --dtype bfloat16 --no-cuda-graph \
+  --max-batch 1 --max-sessions 4 --max-images 1 \
+  --host 127.0.0.1 --port 8059
+```
+
+Send one JPEG/PNG (at most 4 million pixels) and an instruction. Keep the same
+session across navigation steps; reset before changing the instruction. The
+`activevln.r2r.discrete.v1` response contains one `discrete_chunk` with three
+`rows`: ID 0 stops, 1 moves forward in **centimetres**, 2/3 turn left/right in
+**degrees**, and -1 marks padding. Check `parsed_valid` before execution.
+`metadata.return_image` overrides the adapter's default (false when omitted).
+When enabled, `values.visualization` contains `mime_type: image/jpeg` and
+`data_base64`: the observed frame with action annotations, not a predicted future
+frame. The adapter supports R2R and serves one observation at a time.
+
 ## Send your first observation
 
 Keep the HTTP server running. Prepare real JPEG/PNG camera frames and a

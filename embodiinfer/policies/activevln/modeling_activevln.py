@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -27,8 +27,10 @@ from .prompt_activevln import (
 )
 
 if TYPE_CHECKING:
+    from ...engine.core import EngineCore
     from .batching_activevln import ActiveVLNBatchedRuntime
     from .cuda_graph import ActiveVLNGraphRuntime
+    from .serving import ActiveVLNServingAdapter
 
 
 ACTIVEVLN_REPO = "https://github.com/arvillion/ActiveVLN"
@@ -797,6 +799,14 @@ class ActiveVLNPolicy(VLAPolicy):
     def decoder(self) -> _ActiveVLNDecoder:
         return self._decoder
 
+    def build_serving_adapter(
+        self, *, core: EngineCore, checkpoint: str | None = None, config: Mapping[str, Any] | None = None
+    ) -> ActiveVLNServingAdapter:
+        """Expose this policy through the engine's standard serving transports."""
+        from .serving import ActiveVLNServingAdapter
+
+        return ActiveVLNServingAdapter(core=core, checkpoint=checkpoint, config=config)
+
     def collate(self, observations: list[Observation], request_ids: list[str]) -> ActiveVLNBatch:
         return self._processor.collate(observations, request_ids)
 
@@ -1099,6 +1109,7 @@ def _build_activevln(
     *,
     revision: str = ACTIVEVLN_REVISION,
     allow_download: bool = False,
+    load_device: str | torch.device | None = None,
     attention: str = "eager",
     max_new_tokens: int = 512,
     max_context: int = 32768,
@@ -1136,7 +1147,7 @@ def _build_activevln(
     processor = ActiveVLNProcessor(
         checkpoint, revision, allow_download=allow_download, action_space=action_space
     )
-    return ActiveVLNPolicy(
+    policy = ActiveVLNPolicy(
         qwen,
         processor,
         attention=attention,
@@ -1148,3 +1159,4 @@ def _build_activevln(
         do_sample=do_sample,
         action_space=action_space,
     )
+    return policy if load_device is None else policy.to(load_device)

@@ -768,3 +768,26 @@ remains faster in all five completed paired conditions. Neither engine achieves
 40 ms E2E; near-40 ms R2R B=4 numbers describe amortized forward only. No native
 vLLM closed-loop SR/SPL claim follows. The canonical benchmark README retains
 the exact conditions, comparative tables, validation limits and evidence paths.
+
+## Standard serving adapter (2026-12-09)
+
+ActiveVLN R2R now implements `build_serving_adapter` under the owning policy
+package. The standard HTTP/WirelessComm factory accepts `load_device` without
+introducing model-name branches in the engine. Requests contain one encoded
+JPEG/PNG named `observation.images.rgb` and an instruction. Responses retain the
+benchmark-compatible `activevln.r2r.discrete.v1` / `discrete_chunk` contract:
+`rows`, `parsed_valid`, raw text and parsing diagnostics. Optional `return_image`
+returns a JPEG of the input observation annotated with predicted actions.
+
+Serving serializes B=1 GPU work, checks out explicit engine `SessionKey` leases,
+and commits only after decoding, image rendering and JSON validation succeed.
+Decode/render failure rolls back; reset invalidates late commits. Instructions
+cannot change within an episode without reset. This adapter owns no robot SDK,
+robot movement, camera acquisition or episode loop. Deployment runtimes consume
+the existing session/step/reset/close HTTP endpoints.
+
+The scope is the R2R policy and eager B=1 serving (`--no-cuda-graph`). Existing
+benchmark batching, graph configuration and sampling defaults remain unchanged;
+the deployment adapter JSON can explicitly select greedy decoding. CPU tests in
+`tests/test_activevln_serving.py` cover image conversion, response images,
+isolated histories, failed response rollback and reset invalidation.
