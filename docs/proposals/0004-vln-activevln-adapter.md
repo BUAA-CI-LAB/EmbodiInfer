@@ -791,3 +791,18 @@ benchmark batching, graph configuration and sampling defaults remain unchanged;
 the deployment adapter JSON can explicitly select greedy decoding. CPU tests in
 `tests/test_activevln_serving.py` cover image conversion, response images,
 isolated histories, failed response rollback and reset invalidation.
+
+## 自回归 rollout 的连续批处理
+
+公共引擎的 `ContinuousBatcher` 维护 FIFO 等待队列和请求标签。策略通过 `prefill_slot`
+或批量入口 `prefill_slots` 接纳请求，`decode_step` 每次返回完成的槽位。单条输入校验
+失败只影响对应请求。共享前向失败时调用方需报告所有未完成请求并重建运行时。
+
+`ActiveVLNStepDecoder` 在 token 或语法树验证块之间补位，复用固定批的图执行、动作停止
+规则和语法树验证。每个请求携带完整图文历史、独立输出预算及采样随机数流。语法树只提交
+已验证的路径。采样按本行需要的树宽消耗随机数，避免被其他槽位的补齐宽度影响。
+采样请求保持单请求预填充形状，避免合并时 BF16 归约顺序发生变化。
+
+打包预填充使用固定的槽位地址。首次捕获新形状时，预热也只能写入新请求的槽位和独立
+填充区。解码器不持有跨轮会话，完成时直接返回 token、逐 token 行为 logprob 和停止原因。
+验证覆盖长短请求交错、带空洞的槽位、首次图捕获及与独立执行和固定批参考的对照。

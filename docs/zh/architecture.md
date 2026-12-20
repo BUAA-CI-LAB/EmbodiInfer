@@ -73,6 +73,21 @@ CUDA graph 前缀流水线和 `decoder`。
 批次按 `batch_buckets` 填充到最近的可容纳桶大小，以复用 CUDA graph。
 这一收集窗口适合各环境推进速度不同的情况；整个批次同时步进的同步向量化 rollout 直接调用 `EngineCore.execute`。
 
+## 自回归策略的连续批处理
+
+在同一推理线程调用 `ContinuousBatcher.submit(tag, request)` 入队，调用 `step()` 接收
+已完成的 `(tag, result)` 或带 tag 的输入错误。每一步按提交顺序填充空槽，再推进所有在途请求。
+`StepDecoder` 可实现 `prefill_slots` 以合并同时到达的请求。共享计算失败时须丢弃解码器，
+向所有未完成请求报告异常。
+
+`ActiveVLNStepDecoder` 接收独立的完整图文历史，每步推进一个 token 或验证一个语法树块。
+BF16 加速路径使用 `cuda_graph=True`、`fused_ops=True`、`split_attention=True`、
+`attention_kernel="gqa"`、`packed_prefill=True`、`skip_padded_queries=True`、
+`vision_kernel="fused"`、`decode_linear=True` 和 `grammar_tree_budget=31`。
+打包执行为每个槽位预留完整上下文。贪心请求可合并预填充。采样请求各自保持单请求预填充形状
+和独立随机数流，随后共享验证前向。完成时返回 token、行为 logprob 和停止原因。
+跨轮 session KV 复用仍使用固定批运行时。
+
 ## CUDA Graph 捕获与重放 {#cuda-graph-capture}
 
 策略通过 `supports_cuda_graph` 和 `cuda_graph_kind` 声明图捕获能力。

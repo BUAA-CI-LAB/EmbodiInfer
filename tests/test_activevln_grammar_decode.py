@@ -146,3 +146,96 @@ def test_sampled_grammar_tree_checkpoint_graph_replay(checkpoint_policy, budget)
             torch.testing.assert_close(
                 actual.memory.position_ids, expected.memory.position_ids, atol=0, rtol=0
             )
+
+
+@pytest.mark.gpu
+@pytest.mark.activevln
+@pytest.mark.parametrize("sample", [False, True])
+@pytest.mark.parametrize("optimized", [False, True])
+@torch.inference_mode()
+def test_turn_refill_matches_isolated_decode(checkpoint_policy, monkeypatch, sample, optimized):
+    from embodiinfer.engine.continuous_batching import ContinuousBatcher
+    from embodiinfer.policies.activevln.batching_activevln import PreparedActiveVLNBatch
+    from embodiinfer.policies.activevln.continuous_activevln import (
+        ActiveVLNDecodeRequest,
+        ActiveVLNStepDecoder,
+    )
+    from embodiinfer.types import Observation
+
+    policy = checkpoint_policy
+    monkeypatch.setattr(policy, "do_sample", sample)
+    turns = [
+        policy.prepare_device(
+            policy.prepare_host(
+                Observation(
+                    images=torch.full((3, 56, 56), index / 3),
+                    state=torch.empty(0),
+                    instruction_tokens=torch.empty(0, dtype=torch.long),
+                    instruction=instruction,
+                ),
+                initial=True,
+            ),
+            None,
+        )
+        for index, instruction in enumerate(("Walk ahead.", "Go left.", "Go up the stairs. " * 90))
+    ]
+    budgets = [24, 1, 2] if optimized else [6, 1, 2]
+    requests = [ActiveVLNDecodeRequest(turn, budget) for turn, budget in zip(turns, budgets, strict=True)]
+    # The third prompt grows the arena with A still live. Keep the baseline's
+    # initial attention bucket identical for the BF16 parity comparison.
+    assert turns[0].turn.input_ids.size(1) < 512 < turns[2].turn.input_ids.size(1)
+    options = dict(batch_size=2, workspace_tokens=512, sampling_seed=34)
+    if optimized:
+        options.update(
+            cuda_graph=True,
+            fused_ops=True,
+            split_attention=True,
+            grammar_tree_budget=31,
+            query_bucket_size=1,
+            attention_kernel="gqa",
+            vision_kernel="fused",
+            skip_padded_queries=True,
+            packed_prefill=True,
+            decode_linear=True,
+        )
+    batcher = ContinuousBatcher(ActiveVLNStepDecoder(policy, **options))
+    batcher.submit(0, requests[0])
+    batcher.submit(1, requests[1])
+    assert batcher.pending == 2
+    results = dict(batcher.step())
+    assert set(results) == {1}
+    batcher.submit(2, requests[2])
+    while batcher.pending:
+        results.update(batcher.step())
+    assert list(results) == [1, 2, 0]
+    if optimized:
+        stats = batcher.decoder.stats()
+        assert stats["prefill_packed"] == (3 if sample else 2)
+        assert stats["tree_replays"] > 0 and stats["tree_accepted_tokens"] > 0
+        for stage in ("vision", "prefill", "tree", "decode"):
+            assert stats[f"{stage}_fallbacks"] == 0
+
+    # Same FIFO seed assignment, but no overlapping lifetimes or KV growth on live rows.
+    isolated = ContinuousBatcher(ActiveVLNStepDecoder(policy, **options))
+    for index, request in enumerate(requests):
+        isolated.submit(index, request)
+        while not (finished := isolated.step()):
+            pass
+        _, expected = finished[0]
+        assert results[index].stop_reason == expected.stop_reason
+        torch.testing.assert_close(results[index].token_ids, expected.token_ids, atol=0, rtol=0)
+        torch.testing.assert_close(results[index].token_logprobs, expected.token_logprobs, atol=0, rtol=0)
+
+    reference = policy.create_batched_runtime(**options)
+    seeds = torch.Generator(device=reference.device).manual_seed(options["sampling_seed"])
+    for index, request in enumerate(requests):
+        monkeypatch.setattr(policy, "max_new_tokens", request.max_new_tokens)
+        if sample:
+            seed = torch.empty((), dtype=torch.int64, device=reference.device).random_(generator=seeds)
+            reference.sampling_generator.manual_seed(int(seed))
+        batch = PreparedActiveVLNBatch((request.turn,))
+        reference.prewarm_prepared(batch)
+        (expected,) = reference.generate(reference.prefill(batch))
+        assert results[index].stop_reason == expected.stop_reason
+        torch.testing.assert_close(results[index].token_ids, expected.token_ids, atol=0, rtol=0)
+        torch.testing.assert_close(results[index].token_logprobs, expected.token_logprobs, atol=0, rtol=0)

@@ -442,14 +442,20 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
         )
         return min(bucket, self.policy.max_context)
 
-    def _replace_storage(self, capacity: int) -> None:
+    def _replace_storage(self, capacity: int, *, preserve: bool = False) -> None:
         shape = (*self.storage.shape[:-2], capacity, self.storage.shape[-1])
+        if preserve:
+            # A new arrival can grow the arena while other slots are still decoding.
+            storage = self.storage.new_zeros(shape)
+            storage[..., : self.storage.shape[-2], :].copy_(self.storage)
+            self.storage = storage
+            return
         # Prefixes live in separately owned memories, so scratch can be released
         # before replacement; holding both copies would create an artificial OOM.
         self.storage = next(self.policy.parameters()).new_empty(0)
         self.storage = next(self.policy.parameters()).new_zeros(shape)
 
-    def _ensure_capacity(self, required: int) -> None:
+    def _ensure_capacity(self, required: int, *, preserve: bool = False) -> None:
         if required <= self.storage.shape[-2]:
             return
         if self.resident_kv:
@@ -467,7 +473,7 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
         self.packed_graphs.clear()
         self._graph_buffers.clear()
         self._resident_rows = [None] * self.batch_size
-        self._replace_storage(capacity)
+        self._replace_storage(capacity, preserve=preserve)
         if not self.pooled_kv:
             self._row_capacities = [capacity] * self.batch_size
         self.capacity_growths += 1
@@ -623,7 +629,12 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
         return _TextGraph(graph, hidden, positions, buffers.offsets, output)
 
     def _capture_packed_contexts(
-        self, longest: int, context_buckets: Sequence[int], *, tokens: int | None = None
+        self,
+        longest: int,
+        context_buckets: Sequence[int],
+        *,
+        tokens: int | None = None,
+        free_sizes: Sequence[int] | None = None,
     ) -> None:
         """Capture packed buckets, or just ``tokens`` with stable full-context buffers.
 
@@ -660,6 +671,11 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
             counts = range(bucket, most + 1, bucket) if tokens is None else [-(-tokens // bucket) * bucket]
             for count in counts:
                 if (count, key) not in self.packed_graphs:
+                    if free_sizes is not None:
+                        # The warmup forwards also index_copy_ KV. Never reuse the
+                        # previous replay's slot addresses while other rows are live.
+                        indices = self._packed_indices(free_sizes, [0] * self.batch_size, count)
+                        self._packed_buffers.slots[:count].copy_(torch.as_tensor(indices, device=self.device))
                     self.packed_graphs[(count, key)] = self._capture_packed(count, key)
 
     def _packed_graph(self, sizes: Sequence[int], query: int, past: Sequence[int]) -> _TextGraph | None:
@@ -672,6 +688,12 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
         bucket = self.packed_prefill_bucket
         tokens = -(-sum(sizes) // bucket) * bucket
         return self.packed_graphs.get((tokens, key)) if key >= key_bucket else None
+
+    def _packed_indices(self, sizes: Sequence[int], past: Sequence[int], tokens: int) -> np.ndarray:
+        """Map nonempty rows to their KV slices and bucket padding to spare storage."""
+        slots = [self._row_starts[row] + past[row] + np.arange(size) for row, size in enumerate(sizes)]
+        slots.append(self._spare_start + np.arange(tokens - sum(sizes)))
+        return np.concatenate(slots).astype(np.int64)
 
     def _packed_forward(
         self,
@@ -689,16 +711,14 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
         programs = self._packed_programs(tokens)
         bounds = np.cumsum([0, *sizes])
         pad = [0] * (self.batch_size - len(sizes))
-        slots = [self._row_starts[row] + past[row] + np.arange(size) for row, size in enumerate(sizes)]
-        slots.append(self._spare_start + np.arange(tokens - total))
         offsets, lengths, starts, extent, slots, blocks, ends = self._upload(
             np.asarray(past, dtype=np.int64),
             np.asarray([*sizes, *pad], dtype=np.int64),
             np.asarray([*bounds[:-1], *pad], dtype=np.int64),
             np.asarray([query], dtype=np.int64),
-            np.concatenate(slots).astype(np.int64),
+            self._packed_indices(sizes, past, tokens),
             np.asarray(packed_query_blocks(sizes, self._query_group(), programs), dtype=np.int64),
-            bounds[1:].astype(np.int64) - 1,
+            bounds[1:][np.asarray(sizes) > 0].astype(np.int64) - 1,
         )
         buffers = self._packed_buffers
         self._write_lengths.copy_(lengths)
@@ -907,12 +927,15 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
             if (query, key) not in graphs:
                 graphs[(query, key)] = self._capture_batch(query, key, tree=tree)
 
+    # Minimum attention width used by eager and graph execution when storage permits.
+    _MIN_KEY_BUCKET = 512
+
     def _key_bucket(self, extent: int) -> int:
         """Round an attention bound within the allocated scratch storage."""
         limit = self.storage.shape[-2]
         if self.pooled_kv:
             limit = min(limit, self.policy.max_context)
-        return min(limit, max(512, 1 << (extent - 1).bit_length()))
+        return min(limit, max(self._MIN_KEY_BUCKET, 1 << (extent - 1).bit_length()))
 
     def _forward(
         self,
@@ -942,6 +965,29 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
         entry.graph.replay()
         self.counters[f"{stage}_replays"] += 1
         return entry.output.clone()
+
+    def _embed_turns(self, token_ids: torch.Tensor, rows: Sequence[PreparedActiveVLNTurn]) -> torch.Tensor:
+        """Embed text and scatter each turn's image features in input order."""
+        combined = ProcessedTurn(
+            token_ids,
+            torch.ones_like(token_ids),
+            torch.cat([row.turn.pixel_values for row in rows]),
+            torch.cat([row.turn.image_grid_thw for row in rows]),
+            "",
+            "",
+        )
+        hidden = self.policy._text.embed_tokens(token_ids)
+        image_features = self.vision(combined) if self.use_cuda_graph else None
+        if image_features is None:
+            image_features = self.policy._visual(combined.pixel_values, grid_thw=combined.image_grid_thw)
+        image_features = getattr(image_features, "pooler_output", image_features)
+        if isinstance(image_features, (tuple, list)):
+            image_features = image_features[0]
+        image_mask = token_ids == self.policy.qwen.config.image_token_id
+        if int(image_mask.sum()) != image_features.shape[0]:
+            raise ValueError("packed images do not align with batched image tokens")
+        hidden = hidden.masked_scatter(image_mask.unsqueeze(-1).expand_as(hidden), image_features.to(hidden))
+        return hidden
 
     def prefill(self, prepared: PreparedActiveVLNBatch) -> ActiveVLNBatchPrefix:
         """Run one packed vision call and one batched text prefill, starting a transaction."""
@@ -998,27 +1044,7 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
                 position_histories.append(pos)
                 lengths.append(past[index] + size)
                 next_positions.append(row.next_position)
-            combined = ProcessedTurn(
-                token_ids,
-                torch.ones_like(token_ids),
-                torch.cat([row.turn.pixel_values for row in rows]),
-                torch.cat([row.turn.image_grid_thw for row in rows]),
-                "",
-                "",
-            )
-            hidden = self.policy._text.embed_tokens(token_ids)
-            image_features = self.vision(combined) if self.use_cuda_graph else None
-            if image_features is None:
-                image_features = self.policy._visual(combined.pixel_values, grid_thw=combined.image_grid_thw)
-            image_features = getattr(image_features, "pooler_output", image_features)
-            if isinstance(image_features, (tuple, list)):
-                image_features = image_features[0]
-            image_mask = token_ids == self.policy.qwen.config.image_token_id
-            if int(image_mask.sum()) != image_features.shape[0]:
-                raise ValueError("packed images do not align with batched image tokens")
-            hidden = hidden.masked_scatter(
-                image_mask.unsqueeze(-1).expand_as(hidden), image_features.to(hidden)
-            )
+            hidden = self._embed_turns(token_ids, rows)
             self.counters["prefill_actual_tokens"] += sum(sizes)
             if packed is None:
                 hidden = self._forward(
@@ -1065,6 +1091,23 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
             finally:
                 self._pending_generation = None
 
+    def _sample_next(
+        self, logits: torch.Tensor, seen: torch.Tensor, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply the rollout distribution and record the sampled token in its history."""
+        penalty = self.policy.repetition_penalty
+        effective = torch.where(seen, torch.where(logits < 0, logits * penalty, logits / penalty), logits)
+        if self.policy.do_sample:
+            from .grammar_tree_activevln import select_tokens
+
+            token, logprob = select_tokens(effective, self.policy, generator)
+            token, logprob = token[:, None], logprob[:, None]
+        else:
+            token = effective.argmax(-1, keepdim=True)
+            logprob = torch.log_softmax(effective, -1).gather(1, token)
+        seen.scatter_(1, token, True)
+        return token, logprob
+
     def _generate(
         self, prefix: ActiveVLNBatchPrefix, cancelled: Callable[[], bool] | None
     ) -> tuple[ActiveVLNGeneration, ...]:
@@ -1083,17 +1126,7 @@ class ActiveVLNBatchedRuntime(ActiveVLNGraphRuntime):
                 raise SessionCancelledError("batched ActiveVLN generation was cancelled")
             if any(lengths[row] >= self.policy.max_context for row in range(count) if active[row]):
                 raise ValueError("batched generation exceeds the model context limit")
-            penalty = self.policy.repetition_penalty
-            effective = torch.where(seen, torch.where(logits < 0, logits * penalty, logits / penalty), logits)
-            if self.policy.do_sample:
-                from .grammar_tree_activevln import select_tokens
-
-                token, logprob = select_tokens(effective, self.policy, self.sampling_generator)
-                token, logprob = token[:, None], logprob[:, None]
-            else:
-                token = effective.argmax(-1, keepdim=True)
-                logprob = torch.log_softmax(effective, -1).gather(1, token)
-            seen.scatter_(1, token, True)
+            token, logprob = self._sample_next(logits, seen, self.sampling_generator)
             ids = torch.zeros(self.batch_size, 1, device=self.device, dtype=torch.long)
             ids[:count] = token
             position = torch.zeros(3, self.batch_size, 1, device=self.device, dtype=torch.long)
