@@ -87,6 +87,26 @@ CUDA graph can be replayed. Parallel environments finish their step at different
 which is what makes the window useful. A synchronous vectorised rollout, where the whole
 batch steps together, goes straight to `EngineCore.execute`.
 
+## Continuous batching for autoregressive policies
+
+On one execution thread, call `ContinuousBatcher.submit(tag, request)` to queue
+work and `step()` to receive completed `(tag, result)` pairs or tagged input
+errors. Each step fills free slots in FIFO order and advances all live slots.
+A `StepDecoder` can implement `prefill_slots` to process simultaneous arrivals
+together. A shared execution failure requires discarding the decoder and
+reporting the error to every outstanding caller.
+
+`ActiveVLNStepDecoder` accepts independent full-history turns. It advances one
+token or one verified grammar block per step. Pass `cuda_graph=True`,
+`fused_ops=True`, `split_attention=True`, `attention_kernel="gqa"`,
+`packed_prefill=True`, `skip_padded_queries=True`, `vision_kernel="fused"`,
+`decode_linear=True` and `grammar_tree_budget=31` to use the accelerated BF16
+path. Packed execution reserves one full context per slot. Greedy turns can
+share a packed prefill. Sampled turns use separate prompt shapes and RNG
+streams, then share verification forwards. Completed slots publish tokens,
+behavior log probabilities and stop reasons. Session KV reuse remains with
+the fixed-batch runtime.
+
 ## CUDA-graph capture
 
 Policies declare static-shape capture through policy metadata (`supports_cuda_graph`

@@ -20,7 +20,7 @@ import itertools
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -454,148 +454,206 @@ def _penalize(logits: torch.Tensor, seen: torch.Tensor, paths: torch.Tensor, pen
     return logits
 
 
+@dataclass
+class GrammarRow:
+    """Verified history and one uncommitted target draw for a physical KV slot."""
+
+    length: int
+    position: int
+    budget: int
+    seen: set[int]
+    pad: int
+    pending: int
+    score: float
+    generator: torch.Generator | None = None
+    tokens: list[int] = field(default_factory=list)
+    scores: list[float] = field(default_factory=list)
+    reason: str | None = None
+
+
+def start_grammar_rows(
+    runtime: ActiveVLNBatchedRuntime,
+    logits: torch.Tensor,
+    histories: Sequence[torch.Tensor],
+    positions: Sequence[int],
+    budgets: Sequence[int],
+    generators: Sequence[torch.Generator] | None = None,
+) -> list[GrammarRow]:
+    """Draw each prompt's first token using the same penalty and sampling rule as verification."""
+    policy = runtime.policy
+    seen = _history_sets(histories, logits.shape[-1])
+    pads = [min(values) for values in seen]
+    history, first = runtime._upload(_padded(seen, pads), np.asarray(pads, dtype=np.int64)[:, None, None])
+    effective = _penalize(logits[:, None].clone(), history, first, policy.repetition_penalty)[:, 0]
+    if generators is None or not policy.do_sample:
+        ids, scores = select_tokens(effective, policy, runtime.sampling_generator)
+    else:
+        draws = [select_tokens(row, policy, gen) for row, gen in zip(effective, generators, strict=True)]
+        ids, scores = (torch.stack(part) for part in zip(*draws, strict=True))
+    return [
+        GrammarRow(
+            histories[i].numel(),
+            positions[i],
+            budgets[i],
+            seen[i],
+            pads[i],
+            token,
+            score,
+            None if generators is None else generators[i],
+        )
+        for i, (token, score) in enumerate(zip(ids.tolist(), scores.tolist(), strict=True))
+    ]
+
+
+def advance_grammar_block(
+    runtime: ActiveVLNBatchedRuntime,
+    rows: Sequence[GrammarRow | None],
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> None:
+    """Verify one shared block, preserving the KV and RNG of each independent slot."""
+    policy = runtime.policy
+    drafter, budget, stop = runtime.grammar_drafter, runtime.grammar_tree_budget, runtime.grammar_stops
+    count, batch = len(rows), runtime.batch_size
+    sizes = runtime._tree_query_sizes()
+    live = {i: row for i, row in enumerate(rows) if row is not None and row.reason is None}
+    if not live:
+        return
+
+    def check_cancel() -> None:
+        if cancelled is not None and cancelled():
+            raise SessionCancelledError("batched ActiveVLN grammar-tree generation was cancelled")
+
+    check_cancel()
+    trees: dict[int, DraftTree] = {}
+    for slot, row in live.items():
+        if row.length >= policy.max_context:
+            raise ValueError("batched generation exceeds the model context limit")
+        candidate = row.tokens + [row.pending]
+        if len(candidate) >= row.budget or stop(candidate) is not None:
+            continue
+        tree = drafter.tree(candidate, budget)
+        if tree is not None and row.length + tree.size <= min(
+            policy.max_context, runtime._row_capacities[slot]
+        ):
+            trees[slot] = tree
+
+    def width(need: int) -> int:
+        return 1 if need == 1 else next((size for size in sizes if size >= need), need)
+
+    query = width(max((tree.size for tree in trees.values()), default=1))
+    depth = max((tree.path_ids.shape[1] for tree in trees.values()), default=1)
+    input_ids = np.zeros((batch, query), dtype=np.int64)
+    positions = np.zeros((batch, query), dtype=np.int64)
+    ancestors = np.broadcast_to(np.eye(query, dtype=bool), (batch, query, query)).copy()
+    paths = np.zeros((count, query, depth), dtype=np.int64)
+    write_lengths, offsets = [0] * batch, [0] * batch
+    for slot, row in live.items():
+        paths[slot].fill(row.pad)
+        offsets[slot] = row.length
+        tree = trees.get(slot)
+        if tree is None:
+            input_ids[slot, 0] = paths[slot, 0, 0] = row.pending
+            positions[slot, 0] = row.position
+            write_lengths[slot] = 1
+        else:
+            size, tree_depth = tree.path_ids.shape
+            input_ids[slot, :size] = tree.token_ids
+            positions[slot, :size] = row.position + tree.depths
+            ancestors[slot, :size, :size] = tree.ancestors
+            paths[slot, :size, :tree_depth] = np.where(tree.path_valid, tree.path_ids, row.pad)
+            write_lengths[slot] = size
+    is_tree = query > 1
+    seen = [row.seen if row else {0} for row in rows]
+    pads = [row.pad if row else 0 for row in rows]
+    input_ids, positions, history, paths = runtime._upload(
+        input_ids, np.broadcast_to(positions, (3, batch, query)), _padded(seen, pads), paths
+    )
+    hidden = runtime._forward(
+        policy._text.embed_tokens(input_ids),
+        positions,
+        offsets,
+        ancestors=runtime._upload(ancestors)[0] if is_tree else None,
+        write_lengths=write_lengths,
+    )
+    logits = runtime._tree_logits(hidden[:count]) if is_tree else policy._lm_head(hidden[:count])
+    effective = _penalize(logits, history, paths, policy.repetition_penalty)
+    if policy.do_sample and any(row.generator is not None for row in live.values()):
+        # Another request may widen this forward. Never draw for that extra padding.
+        chosen = torch.zeros((count, query), device=logits.device, dtype=torch.long)
+        chosen_scores = torch.zeros_like(chosen, dtype=torch.float32)
+        for slot, row in live.items():
+            n = width(write_lengths[slot])
+            chosen[slot, :n], chosen_scores[slot, :n] = select_tokens(
+                effective[slot, :n], policy, row.generator
+            )
+    else:
+        chosen, chosen_scores = select_tokens(effective, policy, runtime.sampling_generator)
+    chosen_ids, chosen_scores = chosen.tolist(), chosen_scores.tolist()
+    if is_tree:
+        runtime.counters["tree_verified_rows"] += len(trees)
+        runtime.counters["tree_candidate_nodes"] += sum(tree.size for tree in trees.values())
+        runtime.counters["tree_padding_nodes"] += batch * query - sum(write_lengths)
+    kept = []
+    for slot, row in live.items():
+        check_cancel()
+        tree = trees.get(slot)
+        node = 0
+        accepted = []
+        while True:
+            accepted.append(node)
+            row.tokens.append(row.pending)
+            row.scores.append(row.score)
+            reason = stop(row.tokens)
+            if reason is not None or len(row.tokens) >= row.budget:
+                row.reason = reason or "max_tokens"
+                break
+            row.pending = chosen_ids[slot][node]
+            row.score = chosen_scores[slot][node]
+            child = None if tree is None else tree.children.get((node, row.pending))
+            if child is None:
+                break
+            node = child
+        if tree is None:
+            runtime.counters["tree_fallback_tokens"] += 1
+        else:
+            runtime.counters["tree_accepted_tokens"] += len(accepted)
+            if accepted != list(range(len(accepted))):
+                kept.append((slot, row.length, accepted))
+        row.length += len(accepted)
+        row.position += len(accepted)
+        row.seen.update(row.tokens[-len(accepted) :])
+    runtime._keep_tree_nodes(kept)
+
+
 def generate_batched_grammar_tokens(
     runtime: ActiveVLNBatchedRuntime,
     prefix: ActiveVLNBatchPrefix,
     *,
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[ActiveVLNGeneration, ...]:
-    """Decode all live rows with budgeted grammar trees, one tensor forward per block.
-
-    Rows choose trees from their own response prefixes. A row whose pending
-    token is terminal or off-grammar joins the same forward as a singleton.
-    Only accepted nodes enter each row's linear KV history.
-    """
-    policy = runtime.policy
-    drafter, budget, generator = (
-        runtime.grammar_drafter,
-        runtime.grammar_tree_budget,
-        runtime.sampling_generator,
+    """Verify a fixed group with the shared block decoder and commit all histories together."""
+    rows = start_grammar_rows(
+        runtime,
+        prefix.logits,
+        prefix.token_history,
+        prefix.positions,
+        [runtime.policy.max_new_tokens] * len(prefix.lengths),
     )
-    stop = runtime.grammar_stops
-    count, batch = len(prefix.prepared.turns), runtime.batch_size
-    sizes = runtime._tree_query_sizes()
-    penalty = policy.repetition_penalty
-    lengths, coordinates = list(prefix.lengths), list(prefix.positions)
-    seen = _history_sets(prefix.token_history, prefix.logits.shape[-1])
-    # A pad must already be in the row's history; repeating it changes no penalty.
-    pads = [min(values) for values in seen]
-    tokens: list[list[int]] = [[] for _ in range(count)]
-    scores: list[list[float]] = [[] for _ in range(count)]
-    reasons, active = ["max_tokens"] * count, [True] * count
-
-    def check_cancel() -> None:
-        if cancelled is not None and cancelled():
-            raise SessionCancelledError("batched ActiveVLN grammar-tree generation was cancelled")
-
-    history, first = runtime._upload(_padded(seen, pads), np.asarray(pads, dtype=np.int64)[:, None, None])
-    effective = _penalize(prefix.logits[:, None].clone(), history, first, penalty)
-    pending, pending_scores = select_tokens(effective[:, 0], policy, generator)
-    pending_ids, pending_scores = pending.tolist(), pending_scores.tolist()
-
-    while any(active):
-        check_cancel()
-        if any(lengths[row] >= policy.max_context for row in range(count) if active[row]):
-            raise ValueError("batched generation exceeds the model context limit")
-        trees: list[DraftTree | None] = [None] * count
-        for row in range(count):
-            if not active[row]:
-                continue
-            candidate = tokens[row] + [pending_ids[row]]
-            if len(candidate) >= policy.max_new_tokens or stop(candidate) is not None:
-                continue
-            tree = drafter.tree(candidate, budget)
-            if tree is not None and lengths[row] + tree.size > min(
-                policy.max_context, runtime._row_capacities[row]
-            ):
-                tree = None
-            trees[row] = tree
-        need = max((tree.size for tree in trees if tree is not None), default=1)
-        query = 1 if need == 1 else next((size for size in sizes if size >= need), need)
-        depth = max((tree.path_ids.shape[1] for tree in trees if tree is not None), default=1)
-        input_ids = np.zeros((batch, query), dtype=np.int64)
-        positions = np.zeros((batch, query), dtype=np.int64)
-        ancestors = np.broadcast_to(np.eye(query, dtype=bool), (batch, query, query)).copy()
-        paths = np.empty((count, query, depth), dtype=np.int64)
-        write_lengths, offsets = [0] * batch, [0] * batch
-        for row in range(count):
-            paths[row].fill(pads[row])
-            if not active[row]:
-                continue
-            offsets[row] = lengths[row]
-            tree = trees[row]
-            if tree is None:
-                input_ids[row, 0] = paths[row, 0, 0] = pending_ids[row]
-                positions[row, 0] = coordinates[row]
-                write_lengths[row] = 1
-            else:
-                size, tree_depth = tree.path_ids.shape
-                input_ids[row, :size] = tree.token_ids
-                positions[row, :size] = coordinates[row] + tree.depths
-                ancestors[row, :size, :size] = tree.ancestors
-                paths[row, :size, :tree_depth] = np.where(tree.path_valid, tree.path_ids, pads[row])
-                write_lengths[row] = size
-        is_tree = query > 1
-        # Upload everything before the forward: penalty and selection then
-        # queue behind it, and reading the chosen tokens is the step's one wait.
-        input_ids, positions, history, paths = runtime._upload(
-            input_ids, np.broadcast_to(positions, (3, batch, query)), _padded(seen, pads), paths
-        )
-        hidden = runtime._forward(
-            policy._text.embed_tokens(input_ids),
-            positions,
-            offsets,
-            ancestors=runtime._upload(ancestors)[0] if is_tree else None,
-            write_lengths=write_lengths,
-        )
-        logits = runtime._tree_logits(hidden[:count]) if is_tree else policy._lm_head(hidden[:count])
-        effective = _penalize(logits, history, paths, penalty)
-        chosen, chosen_scores = select_tokens(effective, policy, generator)
-        chosen_ids, chosen_scores = chosen.tolist(), chosen_scores.tolist()
-        if is_tree:
-            verified = [tree for tree in trees if tree is not None]
-            runtime.counters["tree_verified_rows"] += len(verified)
-            runtime.counters["tree_candidate_nodes"] += sum(tree.size for tree in verified)
-            runtime.counters["tree_padding_nodes"] += batch * query - sum(write_lengths)
-        kept = []
-        for row in range(count):
-            if not active[row]:
-                continue
-            check_cancel()
-            tree = trees[row]
-            token, score, node = pending_ids[row], pending_scores[row], 0
-            accepted = []
-            while True:
-                accepted.append(node)
-                tokens[row].append(token)
-                scores[row].append(score)
-                reason = stop(tokens[row])
-                if reason is not None or len(tokens[row]) >= policy.max_new_tokens:
-                    reasons[row], active[row] = reason or "max_tokens", False
-                    break
-                drawn = chosen_ids[row][node]
-                child = None if tree is None else tree.children.get((node, drawn))
-                if child is None:
-                    pending_ids[row], pending_scores[row] = drawn, chosen_scores[row][node]
-                    break
-                token, score, node = drawn, chosen_scores[row][node], child
-            if tree is None:
-                runtime.counters["tree_fallback_tokens"] += 1
-            else:
-                runtime.counters["tree_accepted_tokens"] += len(accepted)
-                if accepted != list(range(len(accepted))):
-                    # Physical tree order differs from the linear accepted history.
-                    kept.append((row, lengths[row], accepted))
-            lengths[row] += len(accepted)
-            coordinates[row] += len(accepted)
-            seen[row].update(tokens[row][-len(accepted) :])
-        runtime._keep_tree_nodes(kept)
-    for row in range(count):
-        drafter.observe(tokens[row])
-    split = [len(row_tokens) for row_tokens in tokens]
-    (token_ids,) = runtime._upload(np.fromiter(itertools.chain.from_iterable(tokens), dtype=np.int64))
-    # The Python float round trip is exact only while select_tokens returns float32 scores.
-    (token_scores,) = runtime._upload(np.fromiter(itertools.chain.from_iterable(scores), dtype=np.float32))
+    while any(row.reason is None for row in rows):
+        advance_grammar_block(runtime, rows, cancelled=cancelled)
+    for row in rows:
+        runtime.grammar_drafter.observe(row.tokens)
+    split = [len(row.tokens) for row in rows]
+    tokens = itertools.chain.from_iterable(row.tokens for row in rows)
+    scores = itertools.chain.from_iterable(row.scores for row in rows)
+    (token_ids,) = runtime._upload(np.fromiter(tokens, dtype=np.int64))
+    (token_scores,) = runtime._upload(np.fromiter(scores, dtype=np.float32))
     return runtime._finish_generation(
-        prefix, token_ids.split(split), token_scores.split(split), lengths, coordinates, reasons
+        prefix,
+        token_ids.split(split),
+        token_scores.split(split),
+        [row.length for row in rows],
+        [row.position for row in rows],
+        [row.reason for row in rows],
     )
